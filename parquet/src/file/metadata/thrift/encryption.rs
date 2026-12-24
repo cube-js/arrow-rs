@@ -285,6 +285,11 @@ pub(crate) fn parquet_metadata_with_encryption(
                 "Parquet file has an encrypted footer but decryption properties were not provided"
             ));
         }
+    } else if file_decryption_properties.is_some_and(|p| p.encrypted_footer_required()) {
+        // Cube: the caller doesn't accept files that anyone without a key could have written.
+        return Err(general_err!(
+            "Invalid Parquet file in encrypted mode.  File (or at least the Parquet footer) is not encrypted"
+        ));
     }
 
     let parquet_meta = parquet_metadata_from_bytes(buf, options)

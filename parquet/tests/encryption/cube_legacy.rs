@@ -154,6 +154,42 @@ fn write(encryption: Arc<FileEncryptionProperties>) -> Bytes {
 }
 
 #[test]
+fn test_encrypted_footer_required() {
+    let batch = expected_rows(0..10);
+    let mut plain = Vec::new();
+    let mut writer = ArrowWriter::try_new(&mut plain, batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let plain = Bytes::from(plain);
+
+    let by_key = |required| {
+        FileDecryptionProperties::builder(KEY.to_vec())
+            .with_encrypted_footer_required(required)
+            .build()
+            .unwrap()
+    };
+    let by_hash = FileDecryptionProperties::with_key_retriever(Arc::new(HashKeyRetriever))
+        .with_encrypted_footer_required(true)
+        .build()
+        .unwrap();
+
+    let options = ArrowReaderOptions::new().with_file_decryption_properties(by_key(false));
+    ParquetRecordBatchReaderBuilder::try_new_with_options(plain.clone(), options).unwrap();
+
+    for decryption in [by_key(true), by_hash] {
+        assert_eq!(
+            read(legacy_file(), decryption.clone(), None),
+            expected_rows(0..1000)
+        );
+        let options = ArrowReaderOptions::new().with_file_decryption_properties(decryption);
+        let err = ParquetRecordBatchReaderBuilder::try_new_with_options(plain.clone(), options)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not encrypted"), "{err}");
+    }
+}
+
+#[test]
 fn test_write_cube_legacy_encrypted_file() {
     let encryption = FileEncryptionProperties::builder(KEY.to_vec())
         .with_footer_key_metadata(KEY_HASH.to_vec())
