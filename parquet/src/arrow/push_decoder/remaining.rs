@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::DecodeResult;
-use crate::arrow::arrow_reader::{ParquetRecordBatchReader, RowSelection};
+use crate::arrow::arrow_reader::{ParquetRecordBatchReader, RowSelection, RowSelector};
 use crate::arrow::push_decoder::reader_builder::{
     RowBudget, RowGroupBuildResult, RowGroupReaderBuilder, RowGroupReaderBuilderParts,
 };
@@ -62,6 +62,13 @@ struct RowGroupFrontier {
     /// If predicates are present, row groups with selected rows must be read so
     /// the predicate can decide whether they are actually needed.
     has_predicates: bool,
+    /// Cube: when set, each row group is handed out as a series of work items
+    /// selecting at most this many rows each, so that less data is fetched and
+    /// buffered at a time.
+    split_row_group_reads: Option<usize>,
+    /// Cube: the row group currently being split, as
+    /// `(row_group_idx, row_count, remaining selection within the row group)`.
+    active_split: Option<(usize, usize, RowSelection)>,
 }
 
 impl RowGroupFrontier {
@@ -71,6 +78,7 @@ impl RowGroupFrontier {
         selection: Option<RowSelection>,
         budget: RowBudget,
         has_predicates: bool,
+        split_row_group_reads: Option<usize>,
     ) -> Self {
         Self {
             parquet_metadata,
@@ -78,6 +86,29 @@ impl RowGroupFrontier {
             selection,
             budget,
             has_predicates,
+            split_row_group_reads: split_row_group_reads.filter(|n| *n > 0),
+            active_split: None,
+        }
+    }
+
+    /// Cube: Takes the next chunk of at most `chunk_rows` selected rows from
+    /// `remaining`, storing what is left in `self.active_split`.
+    fn take_split_chunk(
+        &mut self,
+        row_group_idx: usize,
+        row_count: usize,
+        remaining: RowSelection,
+        chunk_rows: usize,
+    ) -> NextRowGroup {
+        let rest = remaining.clone().offset(chunk_rows);
+        if rest.selects_any() {
+            self.active_split = Some((row_group_idx, row_count, rest));
+        }
+        NextRowGroup {
+            row_group_idx,
+            row_count,
+            selection: Some(remaining.limit(chunk_rows)),
+            budget: self.budget,
         }
     }
 
@@ -113,6 +144,7 @@ impl RowGroupFrontier {
     fn clear_remaining(&mut self) {
         self.selection = None;
         self.row_groups.clear();
+        self.active_split = None;
     }
 
     /// Plan whether a selected row group should be read or skipped.
@@ -141,6 +173,21 @@ impl RowGroupFrontier {
 
     /// Advance queued row groups until one should be handed to the builder.
     fn next_readable_row_group(&mut self) -> Result<Option<NextRowGroup>, ParquetError> {
+        if let Some((row_group_idx, row_count, remaining)) = self.active_split.take() {
+            if self.budget.is_exhausted() {
+                self.clear_remaining();
+                return Ok(None);
+            }
+            let chunk_rows = self
+                .split_row_group_reads
+                .expect("split without chunk size");
+            return Ok(Some(self.take_split_chunk(
+                row_group_idx,
+                row_count,
+                remaining,
+                chunk_rows,
+            )));
+        }
         loop {
             let Some(&row_group_idx) = self.row_groups.front() else {
                 return Ok(None);
@@ -185,6 +232,23 @@ impl RowGroupFrontier {
             match self.plan_selected_row_group(next_row_group, selected_rows) {
                 QueuedRowGroupDecision::Read(next_row_group) => {
                     self.row_groups.pop_front();
+                    if let Some(chunk_rows) = self.split_row_group_reads {
+                        let NextRowGroup {
+                            row_group_idx,
+                            row_count,
+                            selection,
+                            budget: _,
+                        } = next_row_group;
+                        let remaining = selection.unwrap_or_else(|| {
+                            RowSelection::from(vec![RowSelector::select(row_count)])
+                        });
+                        return Ok(Some(self.take_split_chunk(
+                            row_group_idx,
+                            row_count,
+                            remaining,
+                            chunk_rows,
+                        )));
+                    }
                     return Ok(Some(next_row_group));
                 }
                 QueuedRowGroupDecision::Skip { remaining_budget } => {
@@ -232,11 +296,14 @@ pub(crate) struct RemainingRowGroupsParts {
     pub offset: Option<usize>,
     /// Output rows still permitted across the remaining row groups.
     pub limit: Option<usize>,
+    /// Cube: whether row group reads are split.
+    pub split_row_group_reads: bool,
     /// Builder-configurable parts of the inner row-group reader builder.
     pub reader_builder: RowGroupReaderBuilderParts,
 }
 
 impl RemainingRowGroups {
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         schema: SchemaRef,
         parquet_metadata: Arc<ParquetMetaData>,
@@ -244,6 +311,7 @@ impl RemainingRowGroups {
         selection: Option<RowSelection>,
         budget: RowBudget,
         has_predicates: bool,
+        split_row_group_reads: Option<usize>,
         row_group_reader_builder: RowGroupReaderBuilder,
     ) -> Self {
         Self {
@@ -254,6 +322,7 @@ impl RemainingRowGroups {
                 selection,
                 budget,
                 has_predicates,
+                split_row_group_reads,
             ),
             row_group_reader_builder,
         }
@@ -273,11 +342,36 @@ impl RemainingRowGroups {
         // `has_predicates` is recomputed by `build()` from the filter.
         let RowGroupFrontier {
             parquet_metadata,
-            row_groups,
-            selection,
+            mut row_groups,
+            mut selection,
             budget,
             has_predicates: _,
+            split_row_group_reads,
+            active_split,
         } = frontier;
+        // Cube: put a partially read row group back at the front of the queue,
+        // with its remaining selection prepended to the global selection.
+        if let Some((row_group_idx, row_count, remaining)) = active_split {
+            let mut selectors: Vec<RowSelector> = remaining.iter().copied().collect();
+            let covered: usize = selectors.iter().map(|s| s.row_count).sum();
+            if covered < row_count {
+                selectors.push(RowSelector::skip(row_count - covered));
+            }
+            match selection {
+                Some(rest) => selectors.extend(rest.iter().copied()),
+                None => {
+                    let rest_rows: i64 = row_groups
+                        .iter()
+                        .map(|idx| parquet_metadata.row_group(*idx).num_rows())
+                        .sum();
+                    if rest_rows > 0 {
+                        selectors.push(RowSelector::select(rest_rows as usize));
+                    }
+                }
+            }
+            row_groups.push_front(row_group_idx);
+            selection = Some(RowSelection::from(selectors));
+        }
         RemainingRowGroupsParts {
             schema,
             metadata: parquet_metadata,
@@ -285,6 +379,7 @@ impl RemainingRowGroups {
             selection,
             offset: budget.offset(),
             limit: budget.limit(),
+            split_row_group_reads: split_row_group_reads.is_some(),
             reader_builder: row_group_reader_builder.into_parts(),
         }
     }
@@ -313,7 +408,7 @@ impl RemainingRowGroups {
     /// Number of row groups remaining (not including the one currently
     /// being decoded).
     pub fn row_groups_remaining(&self) -> usize {
-        self.frontier.row_groups.len()
+        self.frontier.row_groups.len() + usize::from(self.frontier.active_split.is_some())
     }
 
     /// Peek at the file-level row-group index that the next call to

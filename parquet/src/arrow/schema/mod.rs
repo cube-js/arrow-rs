@@ -746,6 +746,9 @@ fn arrow_to_parquet_type(field: &Field, coerce_types: bool) -> Result<Type> {
                 (PhysicalType::INT32, -1)
             } else if *precision <= 18 {
                 (PhysicalType::INT64, -1)
+            } else if *precision <= 27 && matches!(field.data_type(), DataType::Decimal128(_, _)) {
+                // Cube: For backward compatibility with older Cube Store versions (Decimal96)
+                (PhysicalType::INT96, -1)
             } else {
                 (
                     PhysicalType::FIXED_LEN_BYTE_ARRAY,
@@ -2172,7 +2175,8 @@ mod tests {
                     false,
                 ),
                 Field::new("c42", DataType::Decimal32(5, 2), false),
-                Field::new("c43", DataType::Decimal64(18, 12), true),
+                // Cube: Decimal64 is omitted, the embedded IPC schema reads bitWidth 64 as
+                // Decimal128 for CubeStore compatibility.
             ],
             meta(&[("Key", "Value")]),
         );

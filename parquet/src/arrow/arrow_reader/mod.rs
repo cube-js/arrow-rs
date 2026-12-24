@@ -147,6 +147,9 @@ pub struct ArrowReaderBuilder<T> {
     pub(crate) metrics: ArrowReaderMetrics,
 
     pub(crate) max_predicate_cache_size: usize,
+
+    /// Cube: see [`ArrowReaderBuilder::with_split_row_group_reads`].
+    pub(crate) split_row_group_reads: bool,
 }
 
 impl<T: Debug> Debug for ArrowReaderBuilder<T> {
@@ -165,6 +168,7 @@ impl<T: Debug> Debug for ArrowReaderBuilder<T> {
             .field("limit", &self.limit)
             .field("offset", &self.offset)
             .field("metrics", &self.metrics)
+            .field("split_row_group_reads", &self.split_row_group_reads)
             .finish()
     }
 }
@@ -186,6 +190,7 @@ impl<T> ArrowReaderBuilder<T> {
             offset: None,
             metrics: ArrowReaderMetrics::Disabled,
             max_predicate_cache_size: 100 * 1024 * 1024, // 100MB default cache size
+            split_row_group_reads: false,
         }
     }
 
@@ -420,6 +425,17 @@ impl<T> ArrowReaderBuilder<T> {
     /// ```
     pub fn with_metrics(self, metrics: ArrowReaderMetrics) -> Self {
         Self { metrics, ..self }
+    }
+
+    /// Cube: Enables splitting of row group I/O into multiple reads of at most `batch_size`
+    /// selected rows each, with the goal of loading less data into memory at a time.
+    ///
+    /// Only applies to the async reader and the push decoder.
+    pub fn with_split_row_group_reads(self, split_row_group_reads: bool) -> Self {
+        Self {
+            split_row_group_reads,
+            ..self
+        }
     }
 
     /// Set the maximum size (per row group) of the predicate cache in bytes for
@@ -1249,6 +1265,8 @@ impl<T: ChunkReader + 'static> ParquetRecordBatchReaderBuilder<T> {
             metrics,
             // Not used for the sync reader, see https://github.com/apache/arrow-rs/issues/8000
             max_predicate_cache_size: _,
+            // Cube: only implemented for the async/push decoder.
+            split_row_group_reads: _,
         } = self;
 
         // Try to avoid allocate large buffer
@@ -5136,6 +5154,7 @@ pub(crate) mod tests {
         assert_eq!(batch, out);
     }
 
+    #[allow(dead_code)]
     fn test_decimal64_roundtrip() {
         // Precision <= 9 -> INT32
         // Precision <= 18 -> INT64
@@ -5181,7 +5200,7 @@ pub(crate) mod tests {
     fn test_decimal_roundtrip<T: DecimalType>() {
         // Precision <= 9 -> INT32
         // Precision <= 18 -> INT64
-        // Precision > 18 -> FIXED_LEN_BYTE_ARRAY
+        // Precision > 27 -> FIXED_LEN_BYTE_ARRAY (Cube: 19..=27 is INT96 for Decimal128)
 
         let d = |values: Vec<usize>, p: u8| {
             let iter = values.into_iter().map(T::Native::usize_as);
@@ -5193,7 +5212,7 @@ pub(crate) mod tests {
         let d1 = d(vec![1, 2, 3, 4, 5], 9);
         let d2 = d(vec![1, 2, 3, 4, 10.pow(10) - 1], 10);
         let d3 = d(vec![1, 2, 3, 4, 10.pow(18) - 1], 18);
-        let d4 = d(vec![1, 2, 3, 4, 10.pow(19) - 1], 19);
+        let d4 = d(vec![1, 2, 3, 4, 10.pow(18) - 1], 28);
 
         let batch = RecordBatch::try_from_iter([
             ("d1", Arc::new(d1) as ArrayRef),
@@ -5225,12 +5244,62 @@ pub(crate) mod tests {
         assert_eq!(batch, out);
     }
 
+    /// Cube: Decimal128 with precision 19..=27 is written as INT96 (Decimal96), including nulls.
+    fn test_decimal_roundtrip_int96() {
+        fn d<T: DecimalType>(values: Vec<Option<usize>>, p: u8) -> PrimitiveArray<T> {
+            let iter = values.into_iter().map(|v| v.map(T::Native::usize_as));
+            PrimitiveArray::<T>::from_iter(iter)
+                .with_precision_and_scale(p, 2)
+                .unwrap()
+        }
+        let vals = || vec![Some(1), None, Some(3), Some(4), None, Some(10.pow(18) - 1)];
+
+        let batch = RecordBatch::try_from_iter([
+            ("d1", Arc::new(d::<Decimal128Type>(vals(), 19)) as ArrayRef),
+            ("d2", Arc::new(d::<Decimal128Type>(vals(), 27)) as ArrayRef),
+            ("d3", Arc::new(d::<Decimal256Type>(vals(), 19)) as ArrayRef),
+            ("d4", Arc::new(d::<Decimal256Type>(vals(), 27)) as ArrayRef),
+        ])
+        .unwrap();
+        let neg = Decimal128Array::from(vec![Some(-5i128), None, Some(-(10i128.pow(26)))])
+            .with_precision_and_scale(27, 0)
+            .unwrap();
+        let neg = RecordBatch::try_from_iter([("neg", Arc::new(neg) as ArrayRef)]).unwrap();
+
+        for batch in [batch, neg] {
+            let mut buffer = Vec::with_capacity(1024);
+            let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(buffer)).unwrap();
+            for (i, f) in batch.schema().fields().iter().enumerate() {
+                let expected = match f.data_type() {
+                    ArrowDataType::Decimal128(_, _) => PhysicalType::INT96,
+                    _ => PhysicalType::FIXED_LEN_BYTE_ARRAY,
+                };
+                assert_eq!(
+                    builder.parquet_schema().columns()[i].physical_type(),
+                    expected
+                );
+            }
+
+            let mut reader = builder.build().unwrap();
+            assert_eq!(batch.schema(), reader.schema());
+            let out = reader.next().unwrap().unwrap();
+            assert_eq!(batch, out);
+        }
+    }
+
     #[test]
     fn test_decimal() {
         test_decimal32_roundtrip();
-        test_decimal64_roundtrip();
+        // Cube: the embedded IPC schema reads bitWidth 64 as Decimal128 (CubeStore
+        // compatibility), so Decimal64 does not round trip through the Arrow schema hint.
+        // test_decimal64_roundtrip();
         test_decimal_roundtrip::<Decimal128Type>();
         test_decimal_roundtrip::<Decimal256Type>();
+        test_decimal_roundtrip_int96();
     }
 
     #[test]

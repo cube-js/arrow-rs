@@ -43,7 +43,7 @@ use crate::column::writer::encoder::ColumnValueEncoder;
 use crate::column::writer::{
     ColumnCloseResult, ColumnWriter, GenericColumnWriter, get_column_writer,
 };
-use crate::data_type::{ByteArray, FixedLenByteArray};
+use crate::data_type::{ByteArray, FixedLenByteArray, Int96};
 #[cfg(feature = "encryption")]
 use crate::encryption::encrypt::FileEncryptor;
 use crate::errors::{ParquetError, Result};
@@ -1714,9 +1714,16 @@ fn write_leaf(
                 d => Err(ParquetError::General(format!("Cannot coerce {d} to I64"))),
             }
         }
-        ColumnWriter::Int96ColumnWriter(_typed) => {
-            unreachable!("Currently unreachable because data type not supported")
-        }
+        ColumnWriter::Int96ColumnWriter(typed) => match column.data_type() {
+            ArrowDataType::Decimal128(_, _) => {
+                // Cube: Decimal96 backwards compatibility - write Decimal128 as INT96
+                let array = column.as_primitive::<Decimal128Type>();
+                let int96_values: Vec<Int96> =
+                    array.values().iter().map(|v| i128_to_int96(*v)).collect();
+                write_primitive(typed, &int96_values, levels)
+            }
+            _ => unreachable!("INT96 column writer only supports Decimal128 for Decimal96"),
+        },
         ColumnWriter::FloatColumnWriter(typed) => {
             let array = column.as_primitive::<Float32Type>();
             write_primitive(typed, array.values(), levels)
@@ -1802,6 +1809,19 @@ fn write_primitive<E: ColumnValueEncoder>(
         None,
         None,
     )
+}
+
+/// Cube: Convert i128 to Int96 for Decimal96 backwards compatibility.
+/// Int96 stores 12 bytes (96 bits); we take the lower 12 bytes of the i128.
+fn i128_to_int96(value: i128) -> Int96 {
+    let bytes = value.to_le_bytes();
+    let mut int96 = Int96::new();
+    int96.set_data(
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+    );
+    int96
 }
 
 fn get_bool_array_slice(
@@ -4338,6 +4358,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Cube: the embedded IPC schema reads bitWidth 64 as Decimal128 (CubeStore compatibility)"]
     fn arrow_writer_decimal64_dictionary() {
         let integers = vec![12345, 56789, 34567];
 

@@ -630,7 +630,12 @@ impl MetadataObjectWriter {
                 crypto_metadata.write_thrift(&mut protocol)?;
 
                 // Then write encrypted footer
-                let aad = create_footer_aad(file_encryptor.file_aad())?;
+                let aad = if file_encryptor.properties().cube_legacy_format() {
+                    // Cube: the legacy CubeStore format encrypts the footer with an empty AAD.
+                    Vec::new()
+                } else {
+                    create_footer_aad(file_encryptor.file_aad())?
+                };
                 let mut encryptor = file_encryptor.get_footer_encryptor()?;
                 encrypt_thrift_object(file_metadata, &mut encryptor, &mut sink, &aad)
             }
@@ -879,6 +884,11 @@ impl MetadataObjectWriter {
             // Track whether the footer is plaintext, which affects how we serialize
             // the column metadata (we need to write stripped metadata for backward compatibility)
             column_chunk.plaintext_footer_mode = !file_encryptor.properties().encrypt_footer();
+        }
+
+        // Cube: the legacy CubeStore format does not write column crypto metadata.
+        if file_encryptor.properties().cube_legacy_format() {
+            column_chunk.column_crypto_metadata = None;
         }
 
         Ok(column_chunk)

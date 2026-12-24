@@ -352,6 +352,7 @@ pub struct FileDecryptionProperties {
     keys: DecryptionKeys,
     aad_prefix: Option<Vec<u8>>,
     footer_signature_verification: bool,
+    encrypted_footer_required: bool,
 }
 
 impl HeapSize for FileDecryptionProperties {
@@ -382,6 +383,12 @@ impl FileDecryptionProperties {
     /// Returns true if footer signature verification is enabled for files with plaintext footers.
     pub fn check_plaintext_footer_integrity(&self) -> bool {
         self.footer_signature_verification
+    }
+
+    /// Cube: whether reading a file without an encrypted footer is an error, see
+    /// [`DecryptionPropertiesBuilder::with_encrypted_footer_required`].
+    pub fn encrypted_footer_required(&self) -> bool {
+        self.encrypted_footer_required
     }
 
     /// Get the encryption key for decrypting a file's footer,
@@ -456,6 +463,7 @@ pub struct DecryptionPropertiesBuilder {
     column_keys: HashMap<String, Vec<u8>>,
     aad_prefix: Option<Vec<u8>>,
     footer_signature_verification: bool,
+    encrypted_footer_required: bool,
 }
 
 impl DecryptionPropertiesBuilder {
@@ -467,6 +475,7 @@ impl DecryptionPropertiesBuilder {
             column_keys: HashMap::default(),
             aad_prefix: None,
             footer_signature_verification: true,
+            encrypted_footer_required: false,
         }
     }
 
@@ -480,6 +489,7 @@ impl DecryptionPropertiesBuilder {
             keys,
             aad_prefix: self.aad_prefix,
             footer_signature_verification: self.footer_signature_verification,
+            encrypted_footer_required: self.encrypted_footer_required,
         }))
     }
 
@@ -519,6 +529,13 @@ impl DecryptionPropertiesBuilder {
         self.footer_signature_verification = false;
         self
     }
+
+    /// Cube: reject files whose footer isn't encrypted. By default, files that aren't encrypted
+    /// at all are read as usual, even though decryption keys were provided.
+    pub fn with_encrypted_footer_required(mut self, required: bool) -> Self {
+        self.encrypted_footer_required = required;
+        self
+    }
 }
 
 /// Builder for [`FileDecryptionProperties`] that uses a [`KeyRetriever`]
@@ -528,6 +545,7 @@ pub struct DecryptionPropertiesBuilderWithRetriever {
     key_retriever: Arc<dyn KeyRetriever>,
     aad_prefix: Option<Vec<u8>>,
     footer_signature_verification: bool,
+    encrypted_footer_required: bool,
 }
 
 impl DecryptionPropertiesBuilderWithRetriever {
@@ -538,6 +556,7 @@ impl DecryptionPropertiesBuilderWithRetriever {
             key_retriever,
             aad_prefix: None,
             footer_signature_verification: true,
+            encrypted_footer_required: false,
         }
     }
 
@@ -548,6 +567,7 @@ impl DecryptionPropertiesBuilderWithRetriever {
             keys,
             aad_prefix: self.aad_prefix,
             footer_signature_verification: self.footer_signature_verification,
+            encrypted_footer_required: self.encrypted_footer_required,
         }))
     }
 
@@ -563,6 +583,13 @@ impl DecryptionPropertiesBuilderWithRetriever {
     /// Signature verification is enabled by default.
     pub fn disable_footer_signature_verification(mut self) -> Self {
         self.footer_signature_verification = false;
+        self
+    }
+
+    /// Cube: reject files whose footer isn't encrypted. By default, files that aren't encrypted
+    /// at all are read as usual, even though decryption keys were provided.
+    pub fn with_encrypted_footer_required(mut self, required: bool) -> Self {
+        self.encrypted_footer_required = required;
         self
     }
 }

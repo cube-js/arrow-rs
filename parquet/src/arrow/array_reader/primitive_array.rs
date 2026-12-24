@@ -76,6 +76,11 @@ impl IntoBuffer for Vec<Int96> {
             ArrowType::Timestamp(TimeUnit::Nanosecond, _) => {
                 builder.extend(self.iter().map(|x| x.to_nanos()));
             }
+            // Cube: Decimal128(38, 0) is used for the Cube fork's old DataType::Int96 and
+            // DataType::Decimal96, which were both stored as INT96.
+            ArrowType::Decimal128(_, _) => {
+                return Buffer::from_vec(self.iter().map(|x| x.to_i128()).collect::<Vec<i128>>());
+            }
             _ => unreachable!("Invalid target_type for Int96."),
         }
         Buffer::from_vec(builder)
@@ -197,6 +202,10 @@ where
                 ScalarBuffer::new(record_data, 0, len),
                 nulls,
             )),
+            // Cube: old DataType::Int96 / Decimal96 columns are read as Decimal128.
+            PhysicalType::INT96 if matches!(target_type, ArrowType::Decimal128(_, _)) => Arc::new(
+                Decimal128Array::new(ScalarBuffer::new(record_data, 0, len), nulls),
+            ),
             PhysicalType::INT96 => Arc::new(Int64Array::new(
                 ScalarBuffer::new(record_data, 0, len),
                 nulls,
@@ -251,6 +260,16 @@ fn coerce_array(array: ArrayRef, target_type: &ArrowType) -> Result<ArrayRef> {
         ArrowType::Int32 => coerce_i32(array.as_primitive(), target_type),
         ArrowType::Int64 => coerce_i64(array.as_primitive(), target_type),
         ArrowType::Boolean | ArrowType::Float32 | ArrowType::Float64 => Ok(array),
+        // Cube: INT96 read as Decimal128 for the Cube fork's old Int96 / Decimal96 types.
+        ArrowType::Decimal128(_, _) => match target_type {
+            ArrowType::Decimal128(p, s) => Ok(Arc::new(
+                array
+                    .as_primitive::<Decimal128Type>()
+                    .clone()
+                    .with_precision_and_scale(*p, *s)?,
+            )),
+            _ => unreachable!("Cannot coerce Decimal128 to {target_type}"),
+        },
         _ => unreachable!("Cannot coerce array of type {}", array.data_type()),
     }
 }
