@@ -68,7 +68,7 @@ jobs:
           mkdir /d/protoc
           cd /d/protoc
           curl -LO https://github.com/protocolbuffers/protobuf/releases/download/v21.4/protoc-21.4-win64.zip
-          unzip protoc-21.4-win64.zip
+          powershell -NoProfile -Command "Expand-Archive -Path protoc-21.4-win64.zip -DestinationPath ."
           export PATH=$PATH:/d/protoc/bin
           protoc --version
 

@@ -610,7 +610,8 @@ async fn test_data_page_stats_with_all_null_page() {
         DataType::Decimal64(10, 2),  // as INT64
         DataType::Decimal128(8, 2),  // as INT32
         DataType::Decimal128(10, 2), // as INT64
-        DataType::Decimal128(20, 2), // as FIXED_LEN_BYTE_ARRAY
+        DataType::Decimal128(20, 2), // Cube: as INT96
+        DataType::Decimal128(28, 2), // as FIXED_LEN_BYTE_ARRAY
         DataType::Decimal256(8, 2),  // as INT32
         DataType::Decimal256(10, 2), // as INT64
         DataType::Decimal256(20, 2), // as FIXED_LEN_BYTE_ARRAY
@@ -621,16 +622,19 @@ async fn test_data_page_stats_with_all_null_page() {
         let reader = build_parquet_file(4, Some(EnabledStatistics::Page), Some(4), vec![batch]);
 
         let expected_data_type = match data_type {
-            DataType::Dictionary(_, value_type) => value_type.as_ref(),
-            _ => data_type,
+            DataType::Dictionary(_, value_type) => value_type.as_ref().clone(),
+            // Cube: the embedded IPC schema reads bitWidth 64 as Decimal128 (CubeStore
+            // compatibility)
+            DataType::Decimal64(precision, scale) => DataType::Decimal128(*precision, *scale),
+            _ => data_type.clone(),
         };
 
         // There is one data page with 4 nulls
         // The statistics should be present but null
         Test {
             reader: &reader,
-            expected_min: new_null_array(expected_data_type, 1),
-            expected_max: new_null_array(expected_data_type, 1),
+            expected_min: new_null_array(&expected_data_type, 1),
+            expected_max: new_null_array(&expected_data_type, 1),
             expected_null_counts: UInt64Array::from(vec![4]),
             expected_row_counts: Some(UInt64Array::from(vec![4])),
             expected_max_value_exact: BooleanArray::from(vec![false]),
@@ -1992,15 +1996,16 @@ async fn test_decimal64() {
     .build()
     .await;
 
+    // Cube: the embedded IPC schema reads bitWidth 64 as Decimal128 (CubeStore compatibility)
     Test {
         reader: &reader,
         expected_min: Arc::new(
-            Decimal64Array::from(vec![100, -500, 2000])
+            Decimal128Array::from(vec![100, -500, 2000])
                 .with_precision_and_scale(9, 2)
                 .unwrap(),
         ),
         expected_max: Arc::new(
-            Decimal64Array::from(vec![600, 600, 6000])
+            Decimal128Array::from(vec![600, 600, 6000])
                 .with_precision_and_scale(9, 2)
                 .unwrap(),
         ),
@@ -2920,7 +2925,8 @@ mod test {
                 Some(i128::from(600)),
                 Some(i128::from(50)),
             ],
-            20,
+            // Cube: precision 19..=27 is stored as INT96, which has no statistics
+            28,
             2,
         );
         let amount_field = Arc::new(Field::new("amount", amount_array.data_type().clone(), true));
@@ -3019,13 +3025,13 @@ mod test {
         let amount_mins = amount_converter.row_group_mins(row_groups.iter()).unwrap();
         assert_eq!(
             &amount_mins,
-            &decimal128_array([Some(i128::from(-500))], 20, 2)
+            &decimal128_array([Some(i128::from(-500))], 28, 2)
         );
 
         let amount_maxes = amount_converter.row_group_maxes(row_groups.iter()).unwrap();
         assert_eq!(
             &amount_maxes,
-            &decimal128_array([Some(i128::from(2000))], 20, 2)
+            &decimal128_array([Some(i128::from(2000))], 28, 2)
         );
 
         let amount_page_mins = amount_converter
@@ -3037,7 +3043,7 @@ mod test {
             .unwrap();
         assert_eq!(
             &amount_page_mins,
-            &decimal128_array([Some(i128::from(-500)), Some(i128::from(50))], 20, 2)
+            &decimal128_array([Some(i128::from(-500)), Some(i128::from(50))], 28, 2)
         );
 
         let amount_page_maxes = amount_converter
@@ -3049,7 +3055,7 @@ mod test {
             .unwrap();
         assert_eq!(
             &amount_page_maxes,
-            &decimal128_array([Some(i128::from(100)), Some(i128::from(2000))], 20, 2)
+            &decimal128_array([Some(i128::from(100)), Some(i128::from(2000))], 28, 2)
         );
 
         let column_count = parquet_schema.columns().len();

@@ -203,12 +203,9 @@ where
                 nulls,
             )),
             // Cube: old DataType::Int96 / Decimal96 columns are read as Decimal128.
-            PhysicalType::INT96 if matches!(target_type, ArrowType::Decimal128(_, _)) => {
-                Arc::new(Decimal128Array::new(
-                    ScalarBuffer::new(record_data, 0, len),
-                    nulls,
-                ))
-            }
+            PhysicalType::INT96 if matches!(target_type, ArrowType::Decimal128(_, _)) => Arc::new(
+                Decimal128Array::new(ScalarBuffer::new(record_data, 0, len), nulls),
+            ),
             PhysicalType::INT96 => Arc::new(Int64Array::new(
                 ScalarBuffer::new(record_data, 0, len),
                 nulls,

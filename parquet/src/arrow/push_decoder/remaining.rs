@@ -303,6 +303,7 @@ pub(crate) struct RemainingRowGroupsParts {
 }
 
 impl RemainingRowGroups {
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         schema: SchemaRef,
         parquet_metadata: Arc<ParquetMetaData>,

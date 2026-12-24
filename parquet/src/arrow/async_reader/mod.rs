@@ -1364,9 +1364,7 @@ mod tests {
                 split_requests > unsplit_requests,
                 "{split_requests} <= {unsplit_requests}"
             );
-            for batch in [&actual] {
-                assert!(batch.num_rows() > 0);
-            }
+            assert!(actual.num_rows() > 0);
         }
     }
 
