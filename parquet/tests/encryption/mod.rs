@@ -16,6 +16,8 @@
 // under the License.
 
 #[cfg(feature = "encryption")]
+mod cube_legacy;
+#[cfg(feature = "encryption")]
 mod encryption;
 mod encryption_agnostic;
 #[cfg(all(feature = "encryption", feature = "async"))]

@@ -96,6 +96,7 @@ pub struct FileEncryptionProperties {
     column_keys: HashMap<String, EncryptionKey>,
     aad_prefix: Option<Vec<u8>>,
     store_aad_prefix: bool,
+    cube_legacy_format: bool,
 }
 
 impl FileEncryptionProperties {
@@ -137,6 +138,12 @@ impl FileEncryptionProperties {
     /// AAD prefix string uniquely identifies the file and prevents file swapping
     pub fn aad_prefix(&self) -> Option<&Vec<u8>> {
         self.aad_prefix.as_ref()
+    }
+
+    /// Cube: whether files are written in the legacy CubeStore encryption format, see
+    /// [`EncryptionPropertiesBuilder::with_cube_legacy_format`].
+    pub fn cube_legacy_format(&self) -> bool {
+        self.cube_legacy_format
     }
 
     /// Should the AAD prefix be stored in the file
@@ -186,6 +193,7 @@ pub struct EncryptionPropertiesBuilder {
     column_keys: HashMap<String, EncryptionKey>,
     aad_prefix: Option<Vec<u8>>,
     store_aad_prefix: bool,
+    cube_legacy_format: bool,
 }
 
 impl EncryptionPropertiesBuilder {
@@ -197,7 +205,21 @@ impl EncryptionPropertiesBuilder {
             aad_prefix: None,
             encrypt_footer: true,
             store_aad_prefix: false,
+            cube_legacy_format: false,
         }
+    }
+
+    /// Cube: write files in the format of CubeStore's former Parquet encryption implementation,
+    /// so that older CubeStore versions can read them. Defaults to false.
+    ///
+    /// That format is AES_GCM_V1 with an encrypted footer and uniform encryption, except that:
+    /// the footer is encrypted with an empty AAD (rather than `file_aad || 0x00`), column chunks
+    /// carry no `crypto_metadata`, and `aad_file_unique` is 20 bytes long. It requires an
+    /// encrypted footer, no column keys and no AAD prefix. Readers detect the format
+    /// automatically, see [`crate::encryption::decrypt::FileDecryptionProperties`].
+    pub fn with_cube_legacy_format(mut self, cube_legacy_format: bool) -> Self {
+        self.cube_legacy_format = cube_legacy_format;
+        self
     }
 
     /// Set if the footer should be stored in plaintext (not encrypted). Defaults to false.
@@ -276,12 +298,21 @@ impl EncryptionPropertiesBuilder {
 
     /// Build the encryption properties
     pub fn build(self) -> Result<Arc<FileEncryptionProperties>> {
+        if self.cube_legacy_format
+            && (!self.encrypt_footer || !self.column_keys.is_empty() || self.aad_prefix.is_some())
+        {
+            return Err(general_err!(
+                "The Cube legacy encryption format requires an encrypted footer, \
+                 no column keys and no AAD prefix"
+            ));
+        }
         Ok(Arc::new(FileEncryptionProperties {
             encrypt_footer: self.encrypt_footer,
             footer_key: self.footer_key,
             column_keys: self.column_keys,
             aad_prefix: self.aad_prefix,
             store_aad_prefix: self.store_aad_prefix,
+            cube_legacy_format: self.cube_legacy_format,
         }))
     }
 }
@@ -298,7 +329,9 @@ impl FileEncryptor {
     pub(crate) fn new(properties: Arc<FileEncryptionProperties>) -> Result<Self> {
         // Generate unique AAD for file
         let rng = SystemRandom::new();
-        let mut aad_file_unique = vec![0u8; 8];
+        // Cube: the legacy CubeStore format used 20-byte file identifiers, and older readers
+        // reject other lengths.
+        let mut aad_file_unique = vec![0u8; if properties.cube_legacy_format { 20 } else { 8 }];
         rng.fill(&mut aad_file_unique)?;
 
         let file_aad = match properties.aad_prefix.as_ref() {

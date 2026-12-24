@@ -266,6 +266,7 @@ impl ParquetPushDecoderBuilder {
             metrics,
             row_selection_policy,
             max_predicate_cache_size,
+            split_row_group_reads,
         } = self;
 
         // If no row groups were specified, read all of them
@@ -298,6 +299,7 @@ impl ParquetPushDecoderBuilder {
             selection,
             RowBudget::new(offset, limit),
             has_predicates,
+            split_row_group_reads.then_some(batch_size),
             row_group_reader_builder,
         );
 
@@ -321,6 +323,7 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
         selection,
         offset,
         limit,
+        split_row_group_reads,
         reader_builder,
     } = parts;
     let RowGroupReaderBuilderParts {
@@ -352,6 +355,7 @@ fn builder_from_remaining(parts: RemainingRowGroupsParts) -> ParquetPushDecoderB
         offset,
         metrics,
         max_predicate_cache_size,
+        split_row_group_reads,
     }
     // Carry the decoder's already-fetched bytes across the rebuild so the new
     // decoder does not re-request them.

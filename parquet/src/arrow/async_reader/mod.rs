@@ -663,6 +663,7 @@ impl<T: AsyncFileReader + Send + 'static> ParquetRecordBatchStreamBuilder<T> {
             offset,
             metrics,
             max_predicate_cache_size,
+            split_row_group_reads,
         } = self;
 
         // Ensure schema of ParquetRecordBatchStream respects projection, and does
@@ -688,6 +689,7 @@ impl<T: AsyncFileReader + Send + 'static> ParquetRecordBatchStreamBuilder<T> {
             offset,
             metrics,
             max_predicate_cache_size,
+            split_row_group_reads,
         }
         .build()?;
 
@@ -1259,6 +1261,113 @@ mod tests {
             .unwrap();
 
         assert_eq!(async_batches, sync_batches);
+    }
+
+    /// Cube: split row group reads must return the same rows as unsplit reads,
+    /// while issuing more, smaller requests.
+    #[tokio::test]
+    async fn test_async_reader_split_row_group_reads() {
+        use arrow::compute::concat_batches;
+        use arrow_array::types::Int64Type;
+        use arrow_array::{BooleanArray, Int64Array, StringArray};
+        let a: ArrayRef = Arc::new(Int64Array::from_iter(
+            (0..2500).map(|i| if i % 7 == 0 { None } else { Some(i) }),
+        ));
+        let b: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..2500).map(|i| format!("v{i}")),
+        ));
+        let batch = RecordBatch::try_from_iter([("a", a), ("b", b)]).unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1000))
+            .set_data_page_row_count_limit(100)
+            .set_write_batch_size(100)
+            .build();
+        let mut buf = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let data = Bytes::from(buf);
+
+        async fn read(
+            data: Bytes,
+            split: bool,
+            selection: Option<RowSelection>,
+            offset: Option<usize>,
+            limit: Option<usize>,
+            filter: bool,
+        ) -> (Vec<RecordBatch>, usize) {
+            let reader = TestReader::new(data);
+            let requests = reader.requests.clone();
+            let options =
+                ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Required);
+            let mut builder = ParquetRecordBatchStreamBuilder::new_with_options(reader, options)
+                .await
+                .unwrap()
+                .with_batch_size(300)
+                .with_split_row_group_reads(split);
+            if let Some(selection) = selection {
+                builder = builder.with_row_selection(selection);
+            }
+            if let Some(offset) = offset {
+                builder = builder.with_offset(offset);
+            }
+            if let Some(limit) = limit {
+                builder = builder.with_limit(limit);
+            }
+            if filter {
+                let mask = ProjectionMask::leaves(builder.parquet_schema(), [0]);
+                let predicate = ArrowPredicateFn::new(mask, |batch: RecordBatch| {
+                    let a = batch.column(0).as_primitive::<Int64Type>();
+                    Ok(BooleanArray::from_iter(
+                        a.iter().map(|v| Some(v.is_some_and(|v| v % 3 == 0))),
+                    ))
+                });
+                builder = builder.with_row_filter(RowFilter::new(vec![Box::new(predicate)]));
+            }
+            let batches: Vec<_> = builder.build().unwrap().try_collect().await.unwrap();
+            let num_requests = requests.lock().unwrap().len();
+            (batches, num_requests)
+        }
+
+        let selection = || {
+            Some(RowSelection::from(vec![
+                RowSelector::skip(150),
+                RowSelector::select(1200),
+                RowSelector::skip(400),
+                RowSelector::select(750),
+            ]))
+        };
+        let cases = [
+            (None, None, None, false),
+            (selection(), None, None, false),
+            (None, Some(250), Some(1300), false),
+            (selection(), Some(100), Some(900), false),
+            (None, None, None, true),
+            (selection(), None, Some(200), true),
+        ];
+        for (selection, offset, limit, filter) in cases {
+            let (expected, unsplit_requests) = read(
+                data.clone(),
+                false,
+                selection.clone(),
+                offset,
+                limit,
+                filter,
+            )
+            .await;
+            let (actual, split_requests) =
+                read(data.clone(), true, selection, offset, limit, filter).await;
+            let expected = concat_batches(&expected[0].schema(), &expected).unwrap();
+            let actual = concat_batches(&actual[0].schema(), &actual).unwrap();
+            assert_eq!(expected, actual);
+            assert!(
+                split_requests > unsplit_requests,
+                "{split_requests} <= {unsplit_requests}"
+            );
+            for batch in [&actual] {
+                assert!(batch.num_rows() > 0);
+            }
+        }
     }
 
     #[tokio::test]

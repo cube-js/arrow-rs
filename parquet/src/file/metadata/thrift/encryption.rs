@@ -229,6 +229,8 @@ pub(crate) fn parquet_metadata_with_encryption(
     let mut buf = buf;
     let mut file_decryptor = None;
     let decrypted_fmd_buf;
+    // Cube: whether this file uses the legacy CubeStore encryption format.
+    let mut cube_legacy_format = false;
 
     if encrypted_footer {
         let mut prot = ThriftSliceInputProtocol::new(buf);
@@ -255,8 +257,21 @@ pub(crate) fn parquet_metadata_with_encryption(
             let footer_decryptor = decryptor.get_footer_decryptor();
             let aad_footer = crate::encryption::modules::create_footer_aad(decryptor.file_aad())?;
 
-            decrypted_fmd_buf = footer_decryptor?
-                .decrypt(prot.as_slice().as_ref(), aad_footer.as_ref())
+            let footer_decryptor = footer_decryptor?;
+            let ciphertext = prot.as_slice();
+            decrypted_fmd_buf = footer_decryptor
+                .decrypt(ciphertext.as_ref(), aad_footer.as_ref())
+                .or_else(|e| {
+                    // Cube: files written by CubeStore's former Parquet encryption implementation
+                    // encrypt the footer with an empty AAD. See
+                    // `EncryptionPropertiesBuilder::with_cube_legacy_format`.
+                    if file_decryption_properties.aad_prefix().is_some() {
+                        return Err(e);
+                    }
+                    let plaintext = footer_decryptor.decrypt(ciphertext.as_ref(), &[])?;
+                    cube_legacy_format = true;
+                    Ok(plaintext)
+                })
                 .map_err(|_| {
                     general_err!(
                         "Provided footer key and AAD were unable to decrypt parquet footer"
@@ -308,6 +323,34 @@ pub(crate) fn parquet_metadata_with_encryption(
         .into_iter()
         .map(|rg| row_group_from_encrypted_thrift(rg, file_decryptor.as_ref(), options))
         .collect::<Result<Vec<_>>>()?;
+
+    // Cube: the legacy CubeStore format encrypts every column with the footer key, but does not
+    // record that in the column chunks.
+    let row_groups = if cube_legacy_format {
+        row_groups
+            .into_iter()
+            .map(|rg| {
+                let mut builder = rg.into_builder();
+                let columns = builder
+                    .take_columns()
+                    .into_iter()
+                    .map(|c| {
+                        if c.crypto_metadata().is_some() {
+                            return Ok(c);
+                        }
+                        c.into_builder()
+                            .set_column_crypto_metadata(Some(
+                                ColumnCryptoMetaData::ENCRYPTION_WITH_FOOTER_KEY,
+                            ))
+                            .build()
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                builder.set_column_metadata(columns).build()
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        row_groups
+    };
 
     let metadata = ParquetMetaDataBuilder::new(file_metadata)
         .set_row_groups(row_groups)
